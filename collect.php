@@ -5,12 +5,12 @@ require_once __DIR__ . '/public_feed.php';
 /** Сохраняет разметку публичных постов и копии изображений для статического зеркала. */
 final class TelegramMirror
 {
-    public static function build(string $channel, string $domain, string $base, string $output, int $limit = 30, ?callable $http = null): array
+    public static function build(string $channel, string $domain, string $base, string $output, int $limit = 12, ?callable $http = null): array
     {
         $channel = TelegramPublicFeed::channel($channel);
         $domain = TelegramPublicFeed::domain($domain);
         $base = TelegramPublicFeed::mirrorBase($base);
-        $limit = max(4, min(30, $limit));
+        $limit = max(1, min(12, $limit));
         $http = $http ?? static function ($url, $max) use ($domain) { return TelegramPublicFeed::http($url, $max, $domain); };
         if (is_dir($output)) throw new RuntimeException('Каталог результата уже существует: укажите новый каталог.');
         if (!mkdir($output . '/media', 0755, true)) throw new RuntimeException('Не удалось создать каталог зеркала.');
@@ -26,7 +26,7 @@ final class TelegramMirror
         $csp->setAttribute('content', "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'");
         $head->appendChild($csp);
         $bodyNode = $result->getElementsByTagName('body')->item(0);
-        $seen = []; $assets = []; $sources = []; $before = 0; $imagePosts = 0; $images = 0; $expectedImages = 0;
+        $seen = []; $assets = []; $sources = []; $before = 0; $images = 0; $expectedImages = 0;
         for ($page = 0; $page < 10; ++$page) {
             $html = $http('https://' . $domain . '/s/' . $channel . ($before ? '?before=' . $before : ''), 4194304);
             $parsed = TelegramPublicFeed::parse($html, $channel);
@@ -35,11 +35,16 @@ final class TelegramMirror
             try { $dom->loadHTML('<?xml encoding="UTF-8">' . $html, LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING); }
             finally { libxml_clear_errors(); libxml_use_internal_errors($previous); }
             $xpath = new DOMXPath($dom);
-            foreach ($xpath->query('//*[@data-post]') as $node) {
+            $nodes = iterator_to_array($xpath->query('//*[@data-post]'));
+            // На странице Telegram посты идут от старых к новым: сначала выбираем последние.
+            usort($nodes, static function ($a, $b) {
+                return (int)basename($b->getAttribute('data-post')) <=> (int)basename($a->getAttribute('data-post'));
+            });
+            foreach ($nodes as $node) {
                 if (!preg_match('~^' . preg_quote($channel, '~') . '/([1-9]\d*)$~iD', $node->getAttribute('data-post'), $match)) continue;
                 $id = (int)$match[1];
                 if (isset($seen[$id])) continue;
-                if (count($seen) >= 100) break;
+                if (count($seen) >= $limit) break;
                 $seen[$id] = true;
                 $media = $parsed['messages'][$id]['media'];
                 $replacements = [];
@@ -85,9 +90,8 @@ final class TelegramMirror
                     }
                 }
                 $bodyNode->appendChild($copy);
-                if ($media) ++$imagePosts;
             }
-            if ($imagePosts >= $limit || count($seen) >= 100 || !$parsed['before'] || ($before && $parsed['before'] >= $before)) break;
+            if (count($seen) >= $limit || !$parsed['before'] || ($before && $parsed['before'] >= $before)) break;
             $before = $parsed['before'];
         }
         if (!$images) throw new RuntimeException('Нет изображений для публикации зеркала.');
@@ -110,7 +114,7 @@ if (PHP_SAPI === 'cli' && realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE
         $domain = (string)(getenv('TG_DOMAIN') ?: 't.me');
         $base = (string)getenv('MIRROR_BASE_URL');
         $output = $argv[1] ?? (__DIR__ . '/public');
-        $limit = (int)(getenv('TG_LIMIT') ?: 30);
+        $limit = (int)(getenv('TG_LIMIT') ?: 12);
         echo 'Зеркало подготовлено: ' . json_encode(TelegramMirror::build($channel, $domain, $base, $output, $limit), JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR) . PHP_EOL;
     } catch (Throwable $e) {
         fwrite(STDERR, ($e instanceof RuntimeException ? $e->getMessage() : 'Внутренняя ошибка сборщика.') . PHP_EOL);
